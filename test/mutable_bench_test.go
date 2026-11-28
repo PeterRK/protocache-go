@@ -1,9 +1,12 @@
 package test
 
 import (
+	"bytes"
+	"strconv"
 	"testing"
 
 	"github.com/peterrk/protocache-go"
+	"github.com/peterrk/protocache-go/test/pb"
 	"github.com/peterrk/protocache-go/test/pc"
 )
 
@@ -134,9 +137,38 @@ func BenchmarkPartlySerializeEX(b *testing.B) {
 	benchmarkMutableFuse = junk.fuse()
 }
 
-func BenchmarkSerialize(b *testing.B) {
-	message := loadBenchmarkMain(b)
+func BenchmarkSerializeBytesArrayEX(b *testing.B) {
+	raw := loadMutableRaw(b)
+	lengths := []int{3, 0, 8, 40}
+	for _, size := range []int{1, 8, 64} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			values := make([][]byte, size)
+			for i := range values {
+				values[i] = bytes.Repeat([]byte{byte(i)}, lengths[i%len(lengths)])
+			}
+			root := pc.TO_MainEX(raw)
+			root.SetDatav(values)
+			b.ReportAllocs()
+			for b.Loop() {
+				out, err := root.Serialize()
+				if err != nil {
+					b.Fatal(err)
+				}
+				benchmarkMutableBytes = out
+			}
+		})
+	}
+}
 
+func BenchmarkSerialize(b *testing.B) {
+	benchmarkSerialize(b, loadBenchmarkMain(b))
+}
+
+func BenchmarkSerializeSparse(b *testing.B) {
+	benchmarkSerialize(b, &pb.Main{I32: 7})
+}
+
+func benchmarkSerialize(b *testing.B, message *pb.Main) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

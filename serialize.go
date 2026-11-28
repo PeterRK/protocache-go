@@ -1,6 +1,7 @@
 package protocache
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -92,93 +93,62 @@ func encodedBytesWordSize(size int) (int, error) {
 	return int(calcWordSize(uint32(header + size))), nil
 }
 
-func writeEncodedBytes(dst []uint32, data []byte) int {
-	var tmp [5]byte
-	header := tmp[:0]
-	mark := uint32(len(data) << 2)
-	for ; (mark & 0xffffff80) != 0; mark >>= 7 {
-		header = append(header, byte(0x80|(mark&0x7f)))
-	}
-	header = append(header, byte(mark))
-	words := int(calcWordSize(uint32(len(header) + len(data))))
-	buf := castToBytes(dst[:words])
-	copy(buf[:len(header)], header)
-	copy(buf[len(header):], data)
-	return words
+func writeEncodedBytes[T string | []byte](dst []uint32, data T) int {
+	buf := castToBytes(dst)
+	header := binary.PutUvarint(buf, uint64(len(data))<<2)
+	copy(buf[header:], []byte(data))
+	return int(calcWordSize(uint32(header + len(data))))
 }
 
 // EncodeStringArray encodes a string array; it is intended for generated code.
 func EncodeStringArray(vec []string) ([]uint32, error) {
-	var stackLens [8]int
-	lens := stackLens[:0]
-	if len(vec) <= len(stackLens) {
-		lens = stackLens[:len(vec)]
-	} else {
-		lens = make([]int, len(vec))
-	}
-	sizes := [3]int{0, 0, 0}
-	for i := 0; i < len(vec); i++ {
-		words, err := encodedBytesWordSize(len(vec[i]))
-		if err != nil {
-			return nil, err
-		}
-		lens[i] = words
-		sizes[0] += 1
-		sizes[1] += 2
-		sizes[2] += 3
-		if words > 1 {
-			sizes[0] += words
-			if words > 2 {
-				sizes[1] += words
-				if words > 3 {
-					sizes[2] += words
-				}
-			}
-		}
-	}
-	mode := 0
-	for i := 1; i < 3; i++ {
-		if sizes[i] < sizes[mode] {
-			mode = i
-		}
-	}
-	n, m := sizes[mode], mode+1
-	n += 1
-	if n >= (1 << 30) {
-		return nil, errors.New("array size overflow")
-	}
-	out := make([]uint32, 1+len(vec)*m, n)
-	out[0] = uint32((len(vec) << 2) | m)
-	off := 1
-	for i, str := range vec {
-		words := lens[i]
-		if words <= m {
-			writeEncodedBytes(out[off:], castStrToBytes(str))
-		}
-		off += m
-	}
-	off = 1
-	for i, str := range vec {
-		words := lens[i]
-		if words > m {
-			out[off] = calcOffset(uint32(len(out) - off))
-			tail := len(out)
-			out = out[:tail+words]
-			writeEncodedBytes(out[tail:], castStrToBytes(str))
-		}
-		off += m
-	}
-	if n != len(out) {
-		panic("size mismatch")
-	}
-	return out, nil
+	return encodeBytesArray(vec)
 }
 
 // EncodeBytesArray encodes a bytes array; it is intended for generated code.
 func EncodeBytesArray(vec [][]byte) ([]uint32, error) {
-	return encodeArray(len(vec), func(i int) ([]uint32, error) {
-		return encodeBytes(vec[i])
-	})
+	return encodeBytesArray(vec)
+}
+
+func encodeBytesArray[T string | []byte](vec []T) ([]uint32, error) {
+	count := uint64(len(vec))
+	sizes := [3]uint64{count, count * 2, count * 3}
+	for _, value := range vec {
+		words, err := encodedBytesWordSize(len(value))
+		if err != nil {
+			return nil, err
+		}
+		for i := range sizes {
+			if words > i+1 {
+				sizes[i] += uint64(words)
+			}
+		}
+	}
+	mode := 0
+	for i := 1; i < len(sizes); i++ {
+		if sizes[i] < sizes[mode] {
+			mode = i
+		}
+	}
+	size := 1 + sizes[mode]
+	if size >= 1<<30 {
+		return nil, errors.New("array size overflow")
+	}
+	width := mode + 1
+	out := make([]uint32, size)
+	out[0] = uint32(len(vec)<<2 | width)
+	tail := 1 + len(vec)*width
+	for i, value := range vec {
+		cell := 1 + i*width
+		// An inline value fits in at most 12 bytes, including its one-byte header.
+		if len(value) < 4*width {
+			writeEncodedBytes(out[cell:], value)
+		} else {
+			out[cell] = calcOffset(uint32(tail - cell))
+			tail += writeEncodedBytes(out[tail:], value)
+		}
+	}
+	return out, nil
 }
 
 // EncodeObjectArray encodes an object array with encoder; it is intended for generated code.
@@ -316,7 +286,7 @@ func encodeMessage(message protoreflect.Message) ([]uint32, error) {
 	}
 	for i := 0; i < originFields.Len(); i++ {
 		field := originFields.Get(i)
-		if isDeprecated(field) || !message.Has(field) {
+		if !message.Has(field) || isDeprecated(field) {
 			continue
 		}
 		var err error

@@ -3,6 +3,8 @@ package test
 import (
 	"bytes"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/peterrk/protocache-go"
@@ -31,6 +33,36 @@ func TestEXReplayWithoutAccess(t *testing.T) {
 	out, err := root.Serialize()
 	assert(t, err == nil)
 	assert(t, bytes.Equal(raw, out))
+}
+
+func TestEXByteArraysV1(t *testing.T) {
+	// This v1.0.0 Main contains only strv and datav, so its encoding is deterministic.
+	raw, err := os.ReadFile("testdata/compat/v1.0.0/byte-arrays.pc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := pc.TO_MainEX(raw)
+	if got := root.GetStrv(); !slices.Equal(got, []string{"", "four", "seven!!", "five!", strings.Repeat("x", 32)}) {
+		t.Fatalf("decoded strv = %q", got)
+	}
+	blobs := root.GetDatav()
+	if len(blobs) != 5 {
+		t.Fatalf("decoded %d byte strings, want 5", len(blobs))
+	}
+	for i, blob := range blobs {
+		n := 8 + i
+		if !bytes.Equal(blob, bytes.Repeat([]byte{byte(0xff - n)}, n)) {
+			t.Fatalf("decoded datav[%d] = %x", i, blob)
+		}
+	}
+	// Both getters materialized their fields, so Serialize must re-encode them.
+	out, err := root.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw, out) {
+		t.Fatalf("re-encoded Main = %x, want %x", out, raw)
+	}
 }
 
 func TestEXModifyScalarsAndNestedFields(t *testing.T) {
